@@ -1,8 +1,8 @@
 #!/usr/bin/env node
-// Generates the bundled timer sound pack with the ElevenLabs sound-effects API.
+// Generates the bundled timer sound pack with the shared Voice API.
 // Development-time only — the shipping app never talks to the network for sounds.
 //
-//   ELEVENLABS_API_KEY=... node Scripts/generate-sounds.mjs
+//   VOICE_API_TOKEN=... node Scripts/generate-sounds.mjs
 //
 // Output lands in GameToolkit/Resources/Sounds/*.caf (CAF/IMA4 mono, via afconvert).
 // CAF/IMA4 is mandatory, not cosmetic: UNNotificationSound silently falls back to the
@@ -16,11 +16,41 @@ import { mkdirSync, existsSync, writeFileSync, rmSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { setTimeout as delay } from "node:timers/promises";
 
-const KEY = process.env.ELEVENLABS_API_KEY;
-if (!KEY) {
-  console.error("Set ELEVENLABS_API_KEY to generate sounds. Nothing was changed.");
+const voiceToken = process.env.VOICE_API_TOKEN;
+if (!voiceToken) {
+  console.error("Set VOICE_API_TOKEN to generate sounds. Nothing was changed.");
   process.exit(1);
+}
+const voiceOrigin = new URL("https://voice.nathanfennel.com");
+
+async function renderSound(sound) {
+  const headers = { authorization: `Bearer ${voiceToken}`, accept: "audio/mpeg, application/json" };
+  const timeout = AbortSignal.timeout(120_000);
+  let response = await fetch(new URL("/v1/sfx", voiceOrigin), {
+    method: "POST",
+    redirect: "error",
+    signal: timeout,
+    headers: { ...headers, "content-type": "application/json" },
+    body: JSON.stringify({ text: sound.prompt, durationSeconds: sound.duration, promptInfluence: 0.4, loop: false }),
+  });
+  while (response.status === 202) {
+    const { statusUrl } = await response.json();
+    const pollUrl = typeof statusUrl === "string" && new URL(statusUrl, voiceOrigin);
+    if (!pollUrl || pollUrl.origin !== voiceOrigin.origin || pollUrl.username || pollUrl.password || pollUrl.search || pollUrl.hash ||
+        !/^\/v1\/jobs\/sfx\/[\w-]+$/.test(pollUrl.pathname)) {
+      throw new Error("Invalid Voice API status URL");
+    }
+    await delay(2_000, undefined, { signal: timeout });
+    response = await fetch(pollUrl, { headers, redirect: "error", signal: timeout });
+  }
+  if (response.status !== 200 || !response.headers.get("content-type")?.startsWith("audio/mpeg")) {
+    throw new Error(`Voice API returned HTTP ${response.status}`);
+  }
+  const bytes = Buffer.from(await response.arrayBuffer());
+  if (!bytes.length) throw new Error("Voice API returned empty audio");
+  return bytes;
 }
 
 // One distinct character per sound; ids must match TimerSound's raw values.
@@ -50,26 +80,17 @@ for (const sound of SOUNDS) {
   }
 
   console.log(`… generating ${sound.id}`);
-  const response = await fetch(
-    "https://api.elevenlabs.io/v1/sound-generation?output_format=mp3_44100_128",
-    {
-      method: "POST",
-      headers: { "xi-api-key": KEY, "content-type": "application/json" },
-      body: JSON.stringify({
-        text: sound.prompt,
-        duration_seconds: sound.duration,
-        prompt_influence: 0.4,
-      }),
-    },
-  );
-  if (!response.ok) {
-    console.error(`✗ ${sound.id}: HTTP ${response.status} — ${await response.text()}`);
+  let audio;
+  try {
+    audio = await renderSound(sound);
+  } catch (error) {
+    console.error(`✗ ${sound.id}: ${error.message}`);
     process.exitCode = 1;
     continue;
   }
 
   const mp3Path = path.join(tmpDir, `${sound.id}.mp3`);
-  writeFileSync(mp3Path, Buffer.from(await response.arrayBuffer()));
+  writeFileSync(mp3Path, audio);
 
   // CAF container, IMA4 @ 44.1 kHz, mono — ~30 KB per sound.
   execFileSync("afconvert", ["-f", "caff", "-d", "ima4@44100", "-c", "1", mp3Path, cafPath]);
